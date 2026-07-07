@@ -16,15 +16,18 @@ import java.util.UUID;
 @Getter
 @Setter
 public class JobDetail {
-    @Id @MapsId @OneToOne @JoinColumn(name = "entry_id")
+
+    @Id
+    @MapsId
+    @OneToOne
+    @JoinColumn(name = "entry_id")
     private Entry entry;
-    private UUID entryId;
 
     private String company;
     private String role;
 
     @Enumerated(EnumType.STRING)
-    private JobStatus status;         // APPLIED, INTERVIEW, REJECTED, OFFER, GHOSTED
+    private JobStatus status;
 
     private LocalDate dateApplied;
 

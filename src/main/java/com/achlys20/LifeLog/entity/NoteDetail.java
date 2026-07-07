@@ -16,10 +16,14 @@ import java.util.UUID;
 @Getter
 @Setter
 public class NoteDetail {
-    @Id @MapsId @OneToOne
+
+    @Id
+    private UUID entryId;
+
+    @MapsId
+    @OneToOne
     @JoinColumn(name = "entry_id")
     private Entry entry;
-    private UUID entryId;
 
     @Enumerated(EnumType.STRING)
     private NoteSubtype subtype;

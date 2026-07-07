@@ -15,9 +15,12 @@ import java.util.UUID;
 @Getter
 @Setter
 public class JournalDetail {
-    @Id @MapsId @OneToOne @JoinColumn(name = "entry_id")
+
+    @Id
+    @MapsId
+    @OneToOne
+    @JoinColumn(name = "entry_id")
     private Entry entry;
-    private UUID entryId;
 
     @Column(columnDefinition = "TEXT")
     private String body;
