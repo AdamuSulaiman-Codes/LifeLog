@@ -7,6 +7,7 @@ import com.achlys20.LifeLog.repository.NoteDetailRepository;
 import org.springframework.stereotype.Service;
 
 import java.util.Map;
+import java.util.UUID;
 
 @Service
 public class NoteService {
@@ -17,10 +18,6 @@ public class NoteService {
         this.noteDetailRepository = noteDetailRepository;
     }
 
-    // Note the shape change from before: this used to also create the Entry itself
-    // (saveAsNote). Now IngestService owns Entry creation for all four domains in one
-    // place, and this method only builds the NoteDetail half — same pattern as
-    // ExpenseService/JournalService/JobService.createDetail(...).
     public void createDetail(Entry entry, Map<String, Object> fields) {
         NoteDetail detail = new NoteDetail();
         detail.setEntry(entry);
@@ -28,6 +25,22 @@ public class NoteService {
         Object body = fields.get("body");
         detail.setBody(body != null ? body.toString() : entry.getRawText());
         noteDetailRepository.save(detail);
+    }
+
+    public void updateFields(UUID entryId, Map<String, String> updates) {
+        NoteDetail detail = noteDetailRepository.findById(entryId)
+                .orElseThrow(() -> new IllegalStateException("No NoteDetail for entry " + entryId));
+        if (updates.containsKey("body")) detail.setBody(updates.get("body"));
+        if (updates.containsKey("subtype")) {
+            try {
+                detail.setSubtype(NoteSubtype.valueOf(updates.get("subtype").trim().toUpperCase()));
+            } catch (IllegalArgumentException ignored) { /* leave unchanged on bad input */ }
+        }
+        noteDetailRepository.save(detail);
+    }
+
+    public void deleteDetail(UUID entryId) {
+        noteDetailRepository.deleteById(entryId);
     }
 
     private NoteSubtype parseSubtype(Object raw) {

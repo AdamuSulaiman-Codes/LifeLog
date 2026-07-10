@@ -6,6 +6,7 @@ import com.achlys20.LifeLog.repository.JournalDetailRepository;
 import org.springframework.stereotype.Service;
 
 import java.util.Map;
+import java.util.UUID;
 
 @Service
 public class JournalService {
@@ -19,10 +20,19 @@ public class JournalService {
     public void createDetail(Entry entry, Map<String, Object> fields) {
         JournalDetail detail = new JournalDetail();
         detail.setEntry(entry);
-        // Fall back to the raw message text if the classifier didn't extract a
-        // separate "body" — for journal entries these are almost always the same thing.
         Object body = fields.get("body");
         detail.setBody(body != null ? body.toString() : entry.getRawText());
         journalDetailRepository.save(detail);
+    }
+
+    public void updateFields(UUID entryId, Map<String, String> updates) {
+        JournalDetail detail = journalDetailRepository.findById(entryId)
+                .orElseThrow(() -> new IllegalStateException("No JournalDetail for entry " + entryId));
+        if (updates.containsKey("body")) detail.setBody(updates.get("body"));
+        journalDetailRepository.save(detail);
+    }
+
+    public void deleteDetail(UUID entryId) {
+        journalDetailRepository.deleteById(entryId);
     }
 }

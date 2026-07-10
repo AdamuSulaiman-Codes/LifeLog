@@ -18,8 +18,6 @@ public class ExpenseService {
         this.expenseDetailRepository = expenseDetailRepository;
     }
 
-    // Adjust field/getter names here if your ExpenseDetail entity differs slightly
-    // from the guide's sketch (amount, category, merchant, date).
     public void createDetail(Entry entry, Map<String, Object> fields) {
         ExpenseDetail detail = new ExpenseDetail();
         detail.setEntry(entry);
@@ -30,9 +28,26 @@ public class ExpenseService {
         expenseDetailRepository.save(detail);
     }
 
-    // JSON numbers come back from Jackson as Integer/Double/Long depending on the
-    // value — this converts whatever we got into a BigDecimal safely rather than
-    // assuming one specific type and risking a ClassCastException.
+    // updates map uses String values since it's parsed from chat command text
+    // (/edit ... :: amount=5000,category=Food) — different from the Object-typed
+    // fields map used at classification time.
+    public void updateFields(java.util.UUID entryId, Map<String, String> updates) {
+        ExpenseDetail detail = expenseDetailRepository.findById(entryId)
+                .orElseThrow(() -> new IllegalStateException("No ExpenseDetail for entry " + entryId));
+        if (updates.containsKey("amount")) {
+            try {
+                detail.setAmount(new BigDecimal(updates.get("amount")));
+            } catch (NumberFormatException ignored) { /* leave unchanged on bad input */ }
+        }
+        if (updates.containsKey("category")) detail.setCategory(updates.get("category"));
+        if (updates.containsKey("merchant")) detail.setMerchant(updates.get("merchant"));
+        expenseDetailRepository.save(detail);
+    }
+
+    public void deleteDetail(java.util.UUID entryId) {
+        expenseDetailRepository.deleteById(entryId);
+    }
+
     private BigDecimal parseAmount(Object raw) {
         if (raw == null) return BigDecimal.ZERO;
         try {

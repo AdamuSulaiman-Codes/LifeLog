@@ -33,5 +33,7 @@ public class Entry {
 
     @CreationTimestamp
     private Instant createdAt;
+
+    private boolean confirmed;
 }
 

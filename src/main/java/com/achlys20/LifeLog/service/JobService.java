@@ -10,6 +10,7 @@ import org.springframework.stereotype.Service;
 
 import java.time.LocalDate;
 import java.util.Map;
+import java.util.UUID;
 
 @Service
 public class JobService {
@@ -32,8 +33,38 @@ public class JobService {
         jobDetailRepository.save(detail);
     }
 
-    // Defaults to APPLIED on any parse failure — reasonable, since a freshly logged
-    // job entry is almost always "just applied," not any of the later statuses.
+    public void updateFields(UUID entryId, Map<String, String> updates) {
+        JobDetail detail = jobDetailRepository.findById(entryId)
+                .orElseThrow(() -> new IllegalStateException("No JobDetail for entry " + entryId));
+        if (updates.containsKey("company")) detail.setCompany(updates.get("company"));
+        if (updates.containsKey("role")) detail.setRole(updates.get("role"));
+        if (updates.containsKey("status")) {
+            try {
+                detail.setStatus(JobStatus.valueOf(updates.get("status").trim().toUpperCase()));
+            } catch (IllegalArgumentException ignored) { /* leave unchanged on bad input */ }
+        }
+        if (updates.containsKey("notes")) detail.setNotes(updates.get("notes"));
+        jobDetailRepository.save(detail);
+    }
+
+    // Dedicated method for the /status shortcut — returns false on bad input so
+    // EditService can give the user a helpful message instead of a stack trace.
+    public boolean updateStatus(UUID entryId, String newStatus) {
+        JobDetail detail = jobDetailRepository.findById(entryId).orElse(null);
+        if (detail == null) return false;
+        try {
+            detail.setStatus(JobStatus.valueOf(newStatus.trim().toUpperCase()));
+            jobDetailRepository.save(detail);
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    public void deleteDetail(UUID entryId) {
+        jobDetailRepository.deleteById(entryId);
+    }
+
     private JobStatus parseStatus(Object raw) {
         if (raw == null) return JobStatus.APPLIED;
         try {

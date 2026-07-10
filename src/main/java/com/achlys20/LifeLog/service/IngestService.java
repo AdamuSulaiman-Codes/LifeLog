@@ -11,6 +11,7 @@ import org.springframework.stereotype.Service;
 
 import java.util.Map;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 @Service
 public class IngestService {
@@ -24,7 +25,7 @@ public class IngestService {
     private final JobService jobService;
     private final NoteService noteService;
     private final TelegramSenderService telegramSenderService;
-    private final double confidenceThreshold;
+    private final String trustKeyword;
 
     public IngestService(
             ClassificationService classificationService,
@@ -34,7 +35,7 @@ public class IngestService {
             JobService jobService,
             NoteService noteService,
             TelegramSenderService telegramSenderService,
-            @Value("${groq.confidence-threshold}") double confidenceThreshold
+            @Value("${telegram.trust-keyword}") String trustKeyword
     ) {
         this.classificationService = classificationService;
         this.entryRepository = entryRepository;
@@ -43,72 +44,91 @@ public class IngestService {
         this.jobService = jobService;
         this.noteService = noteService;
         this.telegramSenderService = telegramSenderService;
-        this.confidenceThreshold = confidenceThreshold;
+        this.trustKeyword = trustKeyword;
     }
 
+    // Design change from the confidence-threshold version: EVERY message now gets
+    // a confirm step, unless the trust keyword is present. Confidence still
+    // determines which domain we GUESS, but no longer decides whether to ask —
+    // that decision is now 100% deterministic (keyword present or not), which is
+    // more reliable than trusting the LLM's self-reported confidence number.
     public void processIncomingMessage(Long chatId, String text, Long telegramMessageId) {
-        ClassificationResult result = classificationService.classify(text);
+        boolean trusted = containsTrustKeyword(text);
+        String cleanedText = trusted ? stripTrustKeyword(text) : text;
 
-        boolean confidentEnough = result.domain() != null && result.confidence() >= confidenceThreshold;
+        ClassificationResult result = classificationService.classify(cleanedText);
+        // Fall back to NOTE if the classifier totally failed (domain == null) —
+        // we still need *some* domain to pre-fill, even for the guess shown to the user.
+        Domain guessedDomain = result.domain() != null ? result.domain() : Domain.NOTE;
 
-        if (confidentEnough) {
-            Entry entry = new Entry();
-            entry.setDomain(result.domain());
-            entry.setRawText(text);
-            entry.setConfidence(result.confidence());
-            entry.setTelegramMessageId(telegramMessageId);
-            entry = entryRepository.save(entry);
+        Entry entry = new Entry();
+        entry.setDomain(guessedDomain);
+        entry.setRawText(cleanedText);
+        entry.setConfidence(result.confidence());
+        entry.setTelegramMessageId(telegramMessageId);
+        entry.setConfirmed(trusted);
+        entry = entryRepository.save(entry);
 
-            createDetailFor(result.domain(), entry, result.fields());
+        // Detail row is created immediately regardless of confirmed status — this
+        // preserves the classifier's extracted fields (amount, category, etc.) so
+        // they aren't lost while waiting for a button tap. If the user later picks
+        // a different domain, switchDomain() below deletes this and creates a fresh
+        // one for the corrected domain (with fallback fields, since we don't have
+        // extracted fields for a domain the classifier didn't originally guess).
+        createDetailFor(guessedDomain, entry, result.fields());
 
-            telegramSenderService.sendMessage(chatId,
-                    "✅ Logged as " + result.domain() + " (confidence " + result.confidence() + ")");
+        if (trusted) {
+            telegramSenderService.sendMessage(chatId, "✅ Logged as " + guessedDomain + " (trusted)");
         } else {
-            Entry entry = new Entry();
-            entry.setDomain(null);
-            entry.setRawText(text);
-            entry.setConfidence(result.confidence());
-            entry.setTelegramMessageId(telegramMessageId);
-            entry = entryRepository.save(entry);
-
-            telegramSenderService.sendInlineConfirm(chatId, entry.getId(), text);
+            telegramSenderService.sendGuessConfirm(chatId, entry.getId(), guessedDomain, cleanedText);
         }
     }
 
-    public void confirmClassification(UUID entryId, Domain chosenDomain, Long chatId) {
+    public void confirmGuess(UUID entryId, Long chatId) {
+        Entry entry = entryRepository.findById(entryId)
+                .orElseThrow(() -> new IllegalStateException("Entry not found: " + entryId));
+        entry.setConfirmed(true);
+        entryRepository.save(entry);
+        telegramSenderService.sendMessage(chatId, "✅ Confirmed as " + entry.getDomain());
+    }
+
+    public void switchDomain(UUID entryId, Domain newDomain, Long chatId) {
         Entry entry = entryRepository.findById(entryId)
                 .orElseThrow(() -> new IllegalStateException("Entry not found: " + entryId));
 
-        entry.setDomain(chosenDomain);
-        entry.setConfidence(1.0);
+        Domain oldDomain = entry.getDomain();
+        deleteDetailFor(oldDomain, entryId);
+
+        entry.setDomain(newDomain);
+        entry.setConfirmed(true);
         entryRepository.save(entry);
 
-        createDetailFor(chosenDomain, entry, Map.of());
+        // No extracted fields for the corrected domain — falls back to raw text,
+        // same limitation as before. Re-running extraction on correction is a
+        // reasonable future upgrade, not needed now.
+        createDetailFor(newDomain, entry, Map.of());
 
-        telegramSenderService.sendMessage(chatId, "✅ Corrected and logged as " + chosenDomain);
+        telegramSenderService.sendMessage(chatId, "✅ Switched to " + newDomain);
     }
 
-    // Only deletes if the entry is still unclassified — guards against a stale/duplicate
-    // Cancel tap arriving after the entry was already confirmed through a different
-    // button press (slow network, accidental double-tap, etc.). An already-classified
-    // entry has a real detail row backing it; silently deleting it would be a real bug,
-    // not just a cosmetic one.
     public void cancelEntry(UUID entryId, Long chatId) {
         Entry entry = entryRepository.findById(entryId).orElse(null);
-
         if (entry == null) {
             telegramSenderService.sendMessage(chatId, "Nothing to cancel — already handled.");
             return;
         }
-
-        if (entry.getDomain() != null) {
-            log.warn("Cancel requested for already-classified entry {}, ignoring", entryId);
-            telegramSenderService.sendMessage(chatId, "Too late — that one's already logged as " + entry.getDomain() + ".");
-            return;
-        }
-
+        deleteDetailFor(entry.getDomain(), entryId);
         entryRepository.delete(entry);
         telegramSenderService.sendMessage(chatId, "🚫 Discarded.");
+    }
+
+    private boolean containsTrustKeyword(String text) {
+        return Pattern.compile(Pattern.quote(trustKeyword), Pattern.CASE_INSENSITIVE)
+                .matcher(text).find();
+    }
+
+    private String stripTrustKeyword(String text) {
+        return text.replaceAll("(?i)" + Pattern.quote(trustKeyword), "").trim();
     }
 
     private void createDetailFor(Domain domain, Entry entry, Map<String, Object> fields) {
@@ -117,6 +137,15 @@ public class IngestService {
             case JOURNAL -> journalService.createDetail(entry, fields);
             case JOB -> jobService.createDetail(entry, fields);
             case NOTE -> noteService.createDetail(entry, fields);
+        }
+    }
+
+    private void deleteDetailFor(Domain domain, UUID entryId) {
+        switch (domain) {
+            case EXPENSE -> expenseService.deleteDetail(entryId);
+            case JOURNAL -> journalService.deleteDetail(entryId);
+            case JOB -> jobService.deleteDetail(entryId);
+            case NOTE -> noteService.deleteDetail(entryId);
         }
     }
 }

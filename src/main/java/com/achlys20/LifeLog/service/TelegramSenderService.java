@@ -1,9 +1,12 @@
 package com.achlys20.LifeLog.service;
 
+import com.achlys20.LifeLog.entity.Domain;
+import com.achlys20.LifeLog.entity.Entry;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -27,38 +30,56 @@ public class TelegramSenderService {
                 .toBodilessEntity();
     }
 
-    // callback_data formats:
-    //   "confirm:<entryId>:<DOMAIN>" — user picked a domain
-    //   "cancel:<entryId>"           — user wants to discard the entry entirely
-    // Both get parsed apart in the webhook controller's callback_query handler.
-    public void sendInlineConfirm(Long chatId, UUID entryId, String originalText) {
+    // callback_data formats now in use:
+    //   "keep:<entryId>"            — confirm the classifier's guess as-is
+    //   "switch:<entryId>:<DOMAIN>" — override to a different domain
+    //   "cancel:<entryId>"          — discard the pending entry entirely
+    //   "delsearch:<entryId>"       — from /delete results, delete this one
+    //   "delcancel"                 — cancel a /delete search, no entryId needed
+    public void sendGuessConfirm(Long chatId, UUID entryId, Domain guessedDomain, String originalText) {
         String preview = originalText.length() > 60 ? originalText.substring(0, 60) + "..." : originalText;
 
         List<List<Map<String, String>>> keyboard = List.of(
+                List.of(button("✅ Keep: " + guessedDomain, "keep:" + entryId)),
                 List.of(
-                        button("💰 Expense", "confirm:" + entryId + ":EXPENSE"),
-                        button("📓 Journal", "confirm:" + entryId + ":JOURNAL")
+                        button("💰 Expense", "switch:" + entryId + ":EXPENSE"),
+                        button("📓 Journal", "switch:" + entryId + ":JOURNAL")
                 ),
                 List.of(
-                        button("💼 Job", "confirm:" + entryId + ":JOB"),
-                        button("📝 Note", "confirm:" + entryId + ":NOTE")
+                        button("💼 Job", "switch:" + entryId + ":JOB"),
+                        button("📝 Note", "switch:" + entryId + ":NOTE")
                 ),
-                List.of(
-                        button("🚫 Cancel", "cancel:" + entryId)
-                )
+                List.of(button("🚫 Cancel", "cancel:" + entryId))
         );
 
         Map<String, Object> body = Map.of(
                 "chat_id", chatId,
-                "text", "Not sure how to classify this:\n\"" + preview + "\"\nWhich is it?",
+                "text", "Looks like: " + guessedDomain + "\n\"" + preview + "\"\nConfirm or pick a different one:",
                 "reply_markup", Map.of("inline_keyboard", keyboard)
         );
 
-        restClient.post()
-                .uri("/sendMessage")
-                .body(body)
-                .retrieve()
-                .toBodilessEntity();
+        restClient.post().uri("/sendMessage").body(body).retrieve().toBodilessEntity();
+    }
+
+    public void sendDeleteCandidates(Long chatId, List<Entry> candidates) {
+        List<List<Map<String, String>>> keyboard = new ArrayList<>();
+
+        for (Entry entry : candidates) {
+            String preview = entry.getRawText().length() > 40
+                    ? entry.getRawText().substring(0, 40) + "..."
+                    : entry.getRawText();
+            String label = "[" + entry.getDomain() + "] " + preview;
+            keyboard.add(List.of(button(label, "delsearch:" + entry.getId())));
+        }
+        keyboard.add(List.of(button("🚫 None of these", "delcancel")));
+
+        Map<String, Object> body = Map.of(
+                "chat_id", chatId,
+                "text", "Found " + candidates.size() + " match(es). Tap one to delete it:",
+                "reply_markup", Map.of("inline_keyboard", keyboard)
+        );
+
+        restClient.post().uri("/sendMessage").body(body).retrieve().toBodilessEntity();
     }
 
     private Map<String, String> button(String label, String callbackData) {
