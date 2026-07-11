@@ -17,6 +17,8 @@ import java.util.UUID;
 public class JournalDetail {
 
     @Id
+    private UUID entryId;
+
     @MapsId
     @OneToOne
     @JoinColumn(name = "entry_id")

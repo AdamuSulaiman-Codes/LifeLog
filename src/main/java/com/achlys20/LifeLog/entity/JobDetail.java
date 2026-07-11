@@ -18,6 +18,8 @@ import java.util.UUID;
 public class JobDetail {
 
     @Id
+    private UUID entryId;
+
     @MapsId
     @OneToOne
     @JoinColumn(name = "entry_id")
