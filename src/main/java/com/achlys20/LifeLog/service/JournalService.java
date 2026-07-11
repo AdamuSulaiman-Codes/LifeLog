@@ -5,6 +5,7 @@ import com.achlys20.LifeLog.entity.JournalDetail;
 import com.achlys20.LifeLog.repository.JournalDetailRepository;
 import org.springframework.stereotype.Service;
 
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -34,5 +35,16 @@ public class JournalService {
 
     public void deleteDetail(UUID entryId) {
         journalDetailRepository.deleteById(entryId);
+    }
+
+    // Simple in-memory substring search — fine at this volume. A real tsvector
+    // full-text index (mentioned in the SRD) only pays off at much higher row counts.
+    public List<JournalDetail> search(String query) {
+        List<JournalDetail> all = journalDetailRepository.findAll();
+        if (query == null || query.isBlank()) return all;
+        String lower = query.toLowerCase();
+        return all.stream()
+                .filter(j -> j.getBody() != null && j.getBody().toLowerCase().contains(lower))
+                .toList();
     }
 }

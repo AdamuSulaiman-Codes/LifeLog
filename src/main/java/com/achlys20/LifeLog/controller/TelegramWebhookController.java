@@ -15,10 +15,13 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
+import org.telegram.telegrambots.meta.api.objects.Document;
 import org.telegram.telegrambots.meta.api.objects.Message;
+import org.telegram.telegrambots.meta.api.objects.PhotoSize;
 import org.telegram.telegrambots.meta.api.objects.Update;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -53,21 +56,56 @@ public class TelegramWebhookController {
 
     @PostMapping("/telegram")
     public ResponseEntity<Void> handleUpdate(@RequestBody Update update) {
-        if (update.hasMessage() && update.getMessage().getText() != null) {
-            handleTextMessage(update.getMessage());
+        if (update.hasMessage()) {
+            Message message = update.getMessage();
+            if (!message.getChatId().equals(allowedChatId)) {
+                log.warn("Rejected message from unauthorized chat_id {}", message.getChatId());
+                return ResponseEntity.ok().build();
+            }
+
+            // Attachment checks come BEFORE the plain-text check, since a photo
+            // message can carry a caption but message.getText() is null for it —
+            // the caption lives in a separate field (getCaption()).
+            if (message.hasPhoto()) {
+                handlePhoto(message);
+            } else if (message.getDocument() != null) {
+                handleDocument(message);
+            } else if (message.getText() != null) {
+                handleTextMessage(message);
+            }
         } else if (update.hasCallbackQuery()) {
             handleCallback(update.getCallbackQuery());
         }
         return ResponseEntity.ok().build();
     }
 
+    private void handlePhoto(Message message) {
+        // Telegram sends multiple resolutions of the same photo; the last one in
+        // the list is the largest/highest quality — that's the one worth keeping.
+        List<PhotoSize> sizes = message.getPhoto();
+        PhotoSize largest = sizes.get(sizes.size() - 1);
+
+        ingestService.processIncomingAttachment(
+                message.getChatId(),
+                largest.getFileId(),
+                message.getCaption(),
+                (long) message.getMessageId()
+        );
+    }
+
+    private void handleDocument(Message message) {
+        Document doc = message.getDocument();
+
+        ingestService.processIncomingAttachment(
+                message.getChatId(),
+                doc.getFileId(),
+                message.getCaption(),
+                (long) message.getMessageId()
+        );
+    }
+
     private void handleTextMessage(Message message) {
         Long chatId = message.getChatId();
-        if (!chatId.equals(allowedChatId)) {
-            log.warn("Rejected message from unauthorized chat_id {}", chatId);
-            return;
-        }
-
         String text = message.getText().trim();
         Long telegramMessageId = (long) message.getMessageId();
 
@@ -80,12 +118,10 @@ public class TelegramWebhookController {
         } else if (text.startsWith("/edit ")) {
             handleEditCommand(chatId, text);
         } else {
-            // No leading slash — falls through to the normal classify-and-confirm flow.
             ingestService.processIncomingMessage(chatId, text, telegramMessageId);
         }
     }
 
-    // "/list expense 5" or "/list job" (count defaults to 5)
     private void handleListCommand(Long chatId, String text) {
         String[] parts = text.split("\\s+");
         if (parts.length < 2) {
@@ -97,13 +133,11 @@ public class TelegramWebhookController {
         if (parts.length >= 3) {
             try {
                 count = Integer.parseInt(parts[2]);
-            } catch (NumberFormatException ignored) { /* keep default */ }
+            } catch (NumberFormatException ignored) { }
         }
         listService.listRecent(chatId, domain, count);
     }
 
-    // "/status Andela interview" — last word is the status, everything between
-    // "/status " and the last word is the search term.
     private void handleStatusCommand(Long chatId, String text) {
         String rest = text.substring("/status ".length()).trim();
         int lastSpace = rest.lastIndexOf(' ');
@@ -116,7 +150,6 @@ public class TelegramWebhookController {
         editService.updateJobStatus(chatId, searchTerm, newStatus);
     }
 
-    // "/edit Cafe Neo :: category=Transport,amount=5500"
     private void handleEditCommand(Long chatId, String text) {
         String rest = text.substring("/edit ".length());
         String[] halves = rest.split("::", 2);

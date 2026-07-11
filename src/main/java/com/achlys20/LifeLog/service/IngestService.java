@@ -25,6 +25,8 @@ public class IngestService {
     private final JobService jobService;
     private final NoteService noteService;
     private final TelegramSenderService telegramSenderService;
+    private final TelegramFileService telegramFileService;
+    private final CloudinaryService cloudinaryService;
     private final String trustKeyword;
 
     public IngestService(
@@ -35,6 +37,8 @@ public class IngestService {
             JobService jobService,
             NoteService noteService,
             TelegramSenderService telegramSenderService,
+            TelegramFileService telegramFileService,
+            CloudinaryService cloudinaryService,
             @Value("${telegram.trust-keyword}") String trustKeyword
     ) {
         this.classificationService = classificationService;
@@ -44,21 +48,16 @@ public class IngestService {
         this.jobService = jobService;
         this.noteService = noteService;
         this.telegramSenderService = telegramSenderService;
+        this.telegramFileService = telegramFileService;
+        this.cloudinaryService = cloudinaryService;
         this.trustKeyword = trustKeyword;
     }
 
-    // Design change from the confidence-threshold version: EVERY message now gets
-    // a confirm step, unless the trust keyword is present. Confidence still
-    // determines which domain we GUESS, but no longer decides whether to ask —
-    // that decision is now 100% deterministic (keyword present or not), which is
-    // more reliable than trusting the LLM's self-reported confidence number.
     public void processIncomingMessage(Long chatId, String text, Long telegramMessageId) {
         boolean trusted = containsTrustKeyword(text);
         String cleanedText = trusted ? stripTrustKeyword(text) : text;
 
         ClassificationResult result = classificationService.classify(cleanedText);
-        // Fall back to NOTE if the classifier totally failed (domain == null) —
-        // we still need *some* domain to pre-fill, even for the guess shown to the user.
         Domain guessedDomain = result.domain() != null ? result.domain() : Domain.NOTE;
 
         Entry entry = new Entry();
@@ -69,18 +68,42 @@ public class IngestService {
         entry.setConfirmed(trusted);
         entry = entryRepository.save(entry);
 
-        // Detail row is created immediately regardless of confirmed status — this
-        // preserves the classifier's extracted fields (amount, category, etc.) so
-        // they aren't lost while waiting for a button tap. If the user later picks
-        // a different domain, switchDomain() below deletes this and creates a fresh
-        // one for the corrected domain (with fallback fields, since we don't have
-        // extracted fields for a domain the classifier didn't originally guess).
         createDetailFor(guessedDomain, entry, result.fields());
 
         if (trusted) {
             telegramSenderService.sendMessage(chatId, "✅ Logged as " + guessedDomain + " (trusted)");
         } else {
             telegramSenderService.sendGuessConfirm(chatId, entry.getId(), guessedDomain, cleanedText);
+        }
+    }
+
+    // Signature simplified from the Supabase version — no more contentType/fileExtension
+    // params. Cloudinary's "resource_type: auto" (in CloudinaryService) figures out the
+    // file type itself, and public_id doesn't need an extension the way a Supabase
+    // storage path did. Less for the caller (the controller) to compute and pass in.
+    public void processIncomingAttachment(Long chatId, String fileId, String caption, Long telegramMessageId) {
+        String text = (caption != null && !caption.isBlank()) ? caption : "[attachment]";
+        boolean trusted = containsTrustKeyword(text);
+        String cleanedText = trusted ? stripTrustKeyword(text) : text;
+
+        Entry entry = new Entry();
+        entry.setDomain(Domain.NOTE);
+        entry.setRawText(cleanedText);
+        entry.setConfidence(1.0);
+        entry.setTelegramMessageId(telegramMessageId);
+        entry.setConfirmed(trusted);
+        entry = entryRepository.save(entry);
+
+        noteService.createDetail(entry, Map.of("subtype", "misc", "body", cleanedText));
+
+        byte[] fileBytes = telegramFileService.downloadFile(fileId);
+        String url = cloudinaryService.upload(fileBytes, entry.getId().toString());
+        noteService.attachFile(entry.getId(), url);
+
+        if (trusted) {
+            telegramSenderService.sendMessage(chatId, "✅ Logged as NOTE with attachment (trusted)");
+        } else {
+            telegramSenderService.sendGuessConfirm(chatId, entry.getId(), Domain.NOTE, cleanedText);
         }
     }
 
@@ -103,9 +126,6 @@ public class IngestService {
         entry.setConfirmed(true);
         entryRepository.save(entry);
 
-        // No extracted fields for the corrected domain — falls back to raw text,
-        // same limitation as before. Re-running extraction on correction is a
-        // reasonable future upgrade, not needed now.
         createDetailFor(newDomain, entry, Map.of());
 
         telegramSenderService.sendMessage(chatId, "✅ Switched to " + newDomain);

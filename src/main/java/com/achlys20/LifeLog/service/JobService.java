@@ -9,6 +9,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDate;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -41,14 +42,12 @@ public class JobService {
         if (updates.containsKey("status")) {
             try {
                 detail.setStatus(JobStatus.valueOf(updates.get("status").trim().toUpperCase()));
-            } catch (IllegalArgumentException ignored) { /* leave unchanged on bad input */ }
+            } catch (IllegalArgumentException ignored) { }
         }
         if (updates.containsKey("notes")) detail.setNotes(updates.get("notes"));
         jobDetailRepository.save(detail);
     }
 
-    // Dedicated method for the /status shortcut — returns false on bad input so
-    // EditService can give the user a helpful message instead of a stack trace.
     public boolean updateStatus(UUID entryId, String newStatus) {
         JobDetail detail = jobDetailRepository.findById(entryId).orElse(null);
         if (detail == null) return false;
@@ -63,6 +62,16 @@ public class JobService {
 
     public void deleteDetail(UUID entryId) {
         jobDetailRepository.deleteById(entryId);
+    }
+
+    public List<JobDetail> listAll() {
+        return jobDetailRepository.findAll();
+    }
+
+    public long countAppliedSince(LocalDate since) {
+        return jobDetailRepository.findAll().stream()
+                .filter(j -> j.getDateApplied() != null && !j.getDateApplied().isBefore(since))
+                .count();
     }
 
     private JobStatus parseStatus(Object raw) {
