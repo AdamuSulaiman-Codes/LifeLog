@@ -3,6 +3,7 @@ package com.achlys20.LifeLog.service;
 import com.achlys20.LifeLog.dto.ClassificationResult;
 import com.achlys20.LifeLog.entity.Domain;
 import com.achlys20.LifeLog.entity.Entry;
+import com.achlys20.LifeLog.entity.Importance;
 import com.achlys20.LifeLog.repository.EntryRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -66,21 +67,21 @@ public class IngestService {
         entry.setConfidence(result.confidence());
         entry.setTelegramMessageId(telegramMessageId);
         entry.setConfirmed(trusted);
+        entry.setImportance(Importance.NORMAL); // default — never guessed by the LLM, see class-level note below
         entry = entryRepository.save(entry);
 
         createDetailFor(guessedDomain, entry, result.fields());
 
         if (trusted) {
+            // Trusted path skips BOTH the domain confirm and the importance prompt —
+            // that's the whole point of the keyword: zero friction. Importance stays
+            // NORMAL and can be changed later via /edit ... :: importance=high.
             telegramSenderService.sendMessage(chatId, "✅ Logged as " + guessedDomain + " (trusted)");
         } else {
             telegramSenderService.sendGuessConfirm(chatId, entry.getId(), guessedDomain, cleanedText);
         }
     }
 
-    // Signature simplified from the Supabase version — no more contentType/fileExtension
-    // params. Cloudinary's "resource_type: auto" (in CloudinaryService) figures out the
-    // file type itself, and public_id doesn't need an extension the way a Supabase
-    // storage path did. Less for the caller (the controller) to compute and pass in.
     public void processIncomingAttachment(Long chatId, String fileId, String caption, Long telegramMessageId) {
         String text = (caption != null && !caption.isBlank()) ? caption : "[attachment]";
         boolean trusted = containsTrustKeyword(text);
@@ -92,6 +93,7 @@ public class IngestService {
         entry.setConfidence(1.0);
         entry.setTelegramMessageId(telegramMessageId);
         entry.setConfirmed(trusted);
+        entry.setImportance(Importance.NORMAL);
         entry = entryRepository.save(entry);
 
         noteService.createDetail(entry, Map.of("subtype", "misc", "body", cleanedText));
@@ -107,12 +109,17 @@ public class IngestService {
         }
     }
 
+    // Confirming a domain now triggers the importance prompt as the NEXT step,
+    // rather than a final "done" message — importance selection is a separate
+    // follow-up interaction, not bundled into the same keyboard as domain choice.
+    // Reason: combining "which domain" and "how important" into one screen means
+    // 7+ buttons at once, which is worse UX than two focused steps.
     public void confirmGuess(UUID entryId, Long chatId) {
         Entry entry = entryRepository.findById(entryId)
                 .orElseThrow(() -> new IllegalStateException("Entry not found: " + entryId));
         entry.setConfirmed(true);
         entryRepository.save(entry);
-        telegramSenderService.sendMessage(chatId, "✅ Confirmed as " + entry.getDomain());
+        telegramSenderService.sendImportancePrompt(chatId, entryId, entry.getDomain());
     }
 
     public void switchDomain(UUID entryId, Domain newDomain, Long chatId) {
@@ -128,7 +135,7 @@ public class IngestService {
 
         createDetailFor(newDomain, entry, Map.of());
 
-        telegramSenderService.sendMessage(chatId, "✅ Switched to " + newDomain);
+        telegramSenderService.sendImportancePrompt(chatId, entryId, newDomain);
     }
 
     public void cancelEntry(UUID entryId, Long chatId) {
@@ -140,6 +147,14 @@ public class IngestService {
         deleteDetailFor(entry.getDomain(), entryId);
         entryRepository.delete(entry);
         telegramSenderService.sendMessage(chatId, "🚫 Discarded.");
+    }
+
+    public void setImportance(UUID entryId, Importance importance, Long chatId) {
+        Entry entry = entryRepository.findById(entryId)
+                .orElseThrow(() -> new IllegalStateException("Entry not found: " + entryId));
+        entry.setImportance(importance);
+        entryRepository.save(entry);
+        telegramSenderService.sendMessage(chatId, "✅ Importance set to " + importance);
     }
 
     private boolean containsTrustKeyword(String text) {

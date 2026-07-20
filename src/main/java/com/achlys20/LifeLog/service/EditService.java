@@ -2,9 +2,11 @@ package com.achlys20.LifeLog.service;
 
 import com.achlys20.LifeLog.entity.Domain;
 import com.achlys20.LifeLog.entity.Entry;
+import com.achlys20.LifeLog.entity.Importance;
 import com.achlys20.LifeLog.repository.EntryRepository;
 import org.springframework.stereotype.Service;
 
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 
@@ -34,10 +36,6 @@ public class EditService {
         this.noteService = noteService;
     }
 
-    // Acts on the MOST RECENT matching entry — deliberately not a picker menu.
-    // If this turns out to grab the wrong entry in practice, that's the signal to
-    // add disambiguation (same candidate-buttons pattern as DeleteService), not a
-    // reason to have built it upfront speculatively.
     public void editMostRecentMatch(Long chatId, String searchTerm, Map<String, String> updates) {
         Optional<Entry> match = entryRepository
                 .findByRawTextContainingIgnoreCaseOrderByCreatedAtDesc(searchTerm)
@@ -49,7 +47,28 @@ public class EditService {
         }
 
         Entry entry = match.get();
-        applyUpdates(entry, updates);
+
+        // "importance" lives on Entry itself, not any domain's detail table —
+        // pull it out and handle it separately before dispatching whatever's
+        // left to the domain-specific service. A copy of the map, not mutating
+        // the caller's original, since the controller may reuse it in logs.
+        Map<String, String> remaining = new HashMap<>(updates);
+        String importanceValue = remaining.remove("importance");
+        if (importanceValue != null) {
+            try {
+                entry.setImportance(Importance.valueOf(importanceValue.trim().toUpperCase()));
+                entryRepository.save(entry);
+            } catch (IllegalArgumentException e) {
+                telegramSenderService.sendMessage(chatId,
+                        "Unrecognized importance '" + importanceValue + "'. Use: high, normal, low.");
+                return;
+            }
+        }
+
+        if (!remaining.isEmpty()) {
+            applyUpdates(entry, remaining);
+        }
+
         telegramSenderService.sendMessage(chatId, "✏️ Updated: " + entry.getRawText());
     }
 

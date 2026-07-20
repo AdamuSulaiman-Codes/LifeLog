@@ -20,11 +20,67 @@ public class ClassificationService {
 
     private static final Logger log = LoggerFactory.getLogger(ClassificationService.class);
 
-    // Matches the JSON contract from Backend_Build_Guide Section 4. If you change
-    // this prompt, the parsing logic below has to change with it — they're coupled.
+    // v3 — sharpened the journal-vs-note boundary (the AI was defaulting
+    // reflective/emotional text to "note" too often) and made bookmark
+    // detection explicit (URLs and "check this out" phrasing were landing
+    // in misc instead of the bookmark subtype).
     private static final String SYSTEM_PROMPT = """
-        You are a message classifier for a personal logging system. Given a user's raw text
-        message, classify it into exactly one domain and extract structured fields.
+        You are a message classifier for a personal logging system with exactly four
+        domains. Read the user's raw message and decide which ONE domain it belongs to.
+
+        DOMAIN DEFINITIONS — these are narrower than they sound, read carefully:
+
+        - "expense": ALL money movement, both spent and received. Money OUT (paid,
+          bought, spent) is a positive amount. Money IN (got paid, received, income)
+          is a NEGATIVE amount with category "Income".
+
+        - "journal": genuine personal reflection — an emotional reaction, a feeling,
+          or narrating something that happened WITH personal commentary attached.
+          Test: would this sentence make sense written in a diary? "Felt really good
+          about finally fixing the classifier" is journal. "Meeting is at 3pm
+          tomorrow" is NOT journal even though it's personal — it's a bare fact with
+          no reflection, so it's note. When in doubt: does the text express how the
+          person FEELS about something, or just state WHAT happened/will happen?
+          Feelings → journal. Bare facts/plans → note.
+
+        - "job": ONLY tracking a job APPLICATION or interview process — company,
+          role, and status. Never use this for money received from a job.
+
+        - "note": everything else — reminders, lists, bookmarks, quotes, random
+          facts, unclear/incomplete/gibberish text, or bare statements of fact
+          with no personal reflection attached. This is the safe default domain.
+          IMPORTANT: if the text contains a URL, or phrases like "check this out",
+          "read later", "bookmark this", "article about", classify it as
+          domain=note AND subtype=bookmark specifically — do not default these to misc.
+
+        CONFIDENCE CALIBRATION:
+        - Gibberish, a single ambiguous word, or genuine uncertainty → confidence BELOW 0.5.
+        - Only go above 0.8 when the domain is unambiguous given the definitions above.
+
+        EXAMPLES:
+        Input: "Paid 18000 for fuel today"
+        Output: {"domain":"expense","confidence":0.95,"fields":{"amount":18000,"category":"Transport","merchant":null}}
+
+        Input: "Got 300 from a job today"
+        Output: {"domain":"expense","confidence":0.85,"fields":{"amount":-300,"category":"Income","merchant":null}}
+
+        Input: "Applied to Flutterwave for a backend role"
+        Output: {"domain":"job","confidence":0.9,"fields":{"company":"Flutterwave","role":"backend","status":"applied"}}
+
+        Input: "Finally got the classifier working after fighting it all evening, feels really good"
+        Output: {"domain":"journal","confidence":0.9,"fields":{"body":"Finally got the classifier working after fighting it all evening, feels really good"}}
+
+        Input: "Meeting with the team is at 3pm tomorrow"
+        Output: {"domain":"note","confidence":0.75,"fields":{"subtype":"misc","body":"Meeting with the team is at 3pm tomorrow"}}
+
+        Input: "Feeling anxious about the interview tomorrow, hope it goes well"
+        Output: {"domain":"journal","confidence":0.85,"fields":{"body":"Feeling anxious about the interview tomorrow, hope it goes well"}}
+
+        Input: "Check out this article on Postgres tsvector search https://example.com/article"
+        Output: {"domain":"note","confidence":0.9,"fields":{"subtype":"bookmark","body":"Check out this article on Postgres tsvector search https://example.com/article"}}
+
+        Input: "hjkhiuekw"
+        Output: {"domain":"note","confidence":0.15,"fields":{"subtype":"misc","body":"hjkhiuekw"}}
 
         Return ONLY valid JSON, no markdown code fences, no explanation, matching this shape:
         {
@@ -33,7 +89,7 @@ public class ClassificationService {
           "fields": { ... domain-specific fields ... }
         }
 
-        For "expense": fields = { "amount": number, "category": string, "merchant": string|null }
+        For "expense": fields = { "amount": number (negative = income), "category": string, "merchant": string|null }
         For "journal": fields = { "body": string }
         For "job": fields = { "company": string, "role": string, "status": string }
         For "note": fields = { "subtype": "list"|"bookmark"|"quote"|"misc", "body": string }
@@ -76,9 +132,6 @@ public class ClassificationService {
             return parseClassification(content);
 
         } catch (Exception e) {
-            // Network failure, Groq downtime, unexpected response shape — anything here
-            // degrades to "we don't know" rather than throwing. The webhook still has to
-            // acknowledge the user's message even if the AI call is having a bad day.
             log.error("Classification call failed: {}", e.getMessage());
             return ClassificationResult.lowConfidenceFallback();
         }
@@ -86,9 +139,6 @@ public class ClassificationService {
 
     private ClassificationResult parseClassification(String content) {
         try {
-            // Groq occasionally wraps its response in ```json fences despite explicit
-            // instructions not to — this is a known, common LLM behavior, not paranoia.
-            // Strip defensively rather than trusting the prompt was followed exactly.
             String cleaned = content
                     .replaceAll("(?s)```json", "")
                     .replaceAll("(?s)```", "")
@@ -120,9 +170,6 @@ public class ClassificationService {
             return new ClassificationResult(domain, confidence, fields);
 
         } catch (Exception e) {
-            // Malformed JSON entirely — this is the failure mode the whole defensive
-            // parsing exists for. Log the raw content so you can see what actually broke,
-            // don't just swallow it silently.
             log.warn("Failed to parse classifier JSON ({}): raw content was: {}", e.getMessage(), content);
             return ClassificationResult.lowConfidenceFallback();
         }

@@ -1,6 +1,7 @@
 package com.achlys20.LifeLog.controller;
 
 import com.achlys20.LifeLog.entity.Domain;
+import com.achlys20.LifeLog.entity.Importance;
 import com.achlys20.LifeLog.service.DeleteService;
 import com.achlys20.LifeLog.service.EditService;
 import com.achlys20.LifeLog.service.IngestService;
@@ -63,9 +64,6 @@ public class TelegramWebhookController {
                 return ResponseEntity.ok().build();
             }
 
-            // Attachment checks come BEFORE the plain-text check, since a photo
-            // message can carry a caption but message.getText() is null for it —
-            // the caption lives in a separate field (getCaption()).
             if (message.hasPhoto()) {
                 handlePhoto(message);
             } else if (message.getDocument() != null) {
@@ -80,8 +78,6 @@ public class TelegramWebhookController {
     }
 
     private void handlePhoto(Message message) {
-        // Telegram sends multiple resolutions of the same photo; the last one in
-        // the list is the largest/highest quality — that's the one worth keeping.
         List<PhotoSize> sizes = message.getPhoto();
         PhotoSize largest = sizes.get(sizes.size() - 1);
 
@@ -189,6 +185,7 @@ public class TelegramWebhookController {
                 case "keep" -> ingestService.confirmGuess(UUID.fromString(parts[1]), chatId);
                 case "switch" -> ingestService.switchDomain(UUID.fromString(parts[1]), Domain.valueOf(parts[2]), chatId);
                 case "cancel" -> ingestService.cancelEntry(UUID.fromString(parts[1]), chatId);
+                case "importance" -> ingestService.setImportance(UUID.fromString(parts[1]), Importance.valueOf(parts[2]), chatId);
                 case "delsearch" -> deleteService.deleteEntry(UUID.fromString(parts[1]), chatId);
                 case "delcancel" -> telegramSenderService.sendMessage(chatId, "Cancelled — nothing deleted.");
                 default -> log.warn("Unrecognized callback action '{}'", parts[0]);

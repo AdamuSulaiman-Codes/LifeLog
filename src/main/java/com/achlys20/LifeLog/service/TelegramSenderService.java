@@ -30,12 +30,10 @@ public class TelegramSenderService {
                 .toBodilessEntity();
     }
 
-    // callback_data formats now in use:
+    // callback_data formats:
     //   "keep:<entryId>"            — confirm the classifier's guess as-is
     //   "switch:<entryId>:<DOMAIN>" — override to a different domain
     //   "cancel:<entryId>"          — discard the pending entry entirely
-    //   "delsearch:<entryId>"       — from /delete results, delete this one
-    //   "delcancel"                 — cancel a /delete search, no entryId needed
     public void sendGuessConfirm(Long chatId, UUID entryId, Domain guessedDomain, String originalText) {
         String preview = originalText.length() > 60 ? originalText.substring(0, 60) + "..." : originalText;
 
@@ -55,6 +53,29 @@ public class TelegramSenderService {
         Map<String, Object> body = Map.of(
                 "chat_id", chatId,
                 "text", "Looks like: " + guessedDomain + "\n\"" + preview + "\"\nConfirm or pick a different one:",
+                "reply_markup", Map.of("inline_keyboard", keyboard)
+        );
+
+        restClient.post().uri("/sendMessage").body(body).retrieve().toBodilessEntity();
+    }
+
+    // Follow-up prompt shown right after a domain is confirmed/switched — asks
+    // the user to optionally bump importance away from the NORMAL default.
+    // Deliberately NOT something the classifier guesses (see the note in
+    // IngestService about why) — always the same 3-button choice every time.
+    // callback_data: "importance:<entryId>:<TIER>"
+    public void sendImportancePrompt(Long chatId, UUID entryId, Domain confirmedDomain) {
+        List<List<Map<String, String>>> keyboard = List.of(
+                List.of(
+                        button("🔴 High", "importance:" + entryId + ":HIGH"),
+                        button("🟡 Normal", "importance:" + entryId + ":NORMAL"),
+                        button("⚪ Low", "importance:" + entryId + ":LOW")
+                )
+        );
+
+        Map<String, Object> body = Map.of(
+                "chat_id", chatId,
+                "text", "✅ Confirmed as " + confirmedDomain + "\nSet importance (default: Normal):",
                 "reply_markup", Map.of("inline_keyboard", keyboard)
         );
 
