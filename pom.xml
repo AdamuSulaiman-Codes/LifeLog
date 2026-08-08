@@ -49,6 +49,12 @@
 			<scope>runtime</scope>
 		</dependency>
 
+		<!-- Mail (SMTP send + IMAP read for the job email monitor) -->
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-mail</artifactId>
+		</dependency>
+
 		<!-- .env Support -->
 		<dependency>
 			<groupId>me.paulschwarz</groupId>
@@ -88,8 +94,9 @@
 		<!-- PDF export (for journal export) -->
 		<dependency>
 			<groupId>com.itextpdf</groupId>
-			<artifactId>itext7-core</artifactId>
+			<artifactId>itext-core</artifactId>
 			<version>8.0.5</version>
+			<type>pom</type>
 		</dependency>
 
 		<dependency>
@@ -114,6 +121,10 @@
 				<configuration>
 					<source>21</source>
 					<target>21</target>
+					<!-- Fork the compiler: in-process mode silently drops the Lombok
+					     annotation processor on some JDKs (observed on Corretto 21),
+					     producing "cannot find symbol" for every generated method. -->
+					<fork>true</fork>
 
 					<annotationProcessorPaths>
 						<path>

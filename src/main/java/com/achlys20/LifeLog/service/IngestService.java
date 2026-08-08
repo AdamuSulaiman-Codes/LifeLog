@@ -4,6 +4,7 @@ import com.achlys20.LifeLog.dto.ClassificationResult;
 import com.achlys20.LifeLog.entity.Domain;
 import com.achlys20.LifeLog.entity.Entry;
 import com.achlys20.LifeLog.entity.Importance;
+import com.achlys20.LifeLog.entity.PracticeProblem;
 import com.achlys20.LifeLog.repository.EntryRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,10 +22,10 @@ public class IngestService {
 
     private final ClassificationService classificationService;
     private final EntryRepository entryRepository;
-    private final ExpenseService expenseService;
     private final JournalService journalService;
     private final JobService jobService;
     private final NoteService noteService;
+    private final PracticeService practiceService;
     private final TelegramSenderService telegramSenderService;
     private final TelegramFileService telegramFileService;
     private final CloudinaryService cloudinaryService;
@@ -33,10 +34,10 @@ public class IngestService {
     public IngestService(
             ClassificationService classificationService,
             EntryRepository entryRepository,
-            ExpenseService expenseService,
             JournalService journalService,
             JobService jobService,
             NoteService noteService,
+            PracticeService practiceService,
             TelegramSenderService telegramSenderService,
             TelegramFileService telegramFileService,
             CloudinaryService cloudinaryService,
@@ -44,10 +45,10 @@ public class IngestService {
     ) {
         this.classificationService = classificationService;
         this.entryRepository = entryRepository;
-        this.expenseService = expenseService;
         this.journalService = journalService;
         this.jobService = jobService;
         this.noteService = noteService;
+        this.practiceService = practiceService;
         this.telegramSenderService = telegramSenderService;
         this.telegramFileService = telegramFileService;
         this.cloudinaryService = cloudinaryService;
@@ -67,15 +68,12 @@ public class IngestService {
         entry.setConfidence(result.confidence());
         entry.setTelegramMessageId(telegramMessageId);
         entry.setConfirmed(trusted);
-        entry.setImportance(Importance.NORMAL); // default — never guessed by the LLM, see class-level note below
+        entry.setImportance(Importance.NORMAL);
         entry = entryRepository.save(entry);
 
         createDetailFor(guessedDomain, entry, result.fields());
 
         if (trusted) {
-            // Trusted path skips BOTH the domain confirm and the importance prompt —
-            // that's the whole point of the keyword: zero friction. Importance stays
-            // NORMAL and can be changed later via /edit ... :: importance=high.
             telegramSenderService.sendMessage(chatId, "✅ Logged as " + guessedDomain + " (trusted)");
         } else {
             telegramSenderService.sendGuessConfirm(chatId, entry.getId(), guessedDomain, cleanedText);
@@ -109,17 +107,22 @@ public class IngestService {
         }
     }
 
-    // Confirming a domain now triggers the importance prompt as the NEXT step,
-    // rather than a final "done" message — importance selection is a separate
-    // follow-up interaction, not bundled into the same keyboard as domain choice.
-    // Reason: combining "which domain" and "how important" into one screen means
-    // 7+ buttons at once, which is worse UX than two focused steps.
+    // Branches: a PRACTICE entry that's a REVIEW (not first solve) gets the
+    // difficulty prompt instead of the importance prompt — asking "how
+    // important is this to you" makes little sense for a spaced-repetition
+    // log entry, and stacking a 3rd sequential prompt on top of domain-confirm
+    // would be too many taps for one message.
     public void confirmGuess(UUID entryId, Long chatId) {
         Entry entry = entryRepository.findById(entryId)
                 .orElseThrow(() -> new IllegalStateException("Entry not found: " + entryId));
         entry.setConfirmed(true);
         entryRepository.save(entry);
-        telegramSenderService.sendImportancePrompt(chatId, entryId, entry.getDomain());
+
+        if (entry.getDomain() == Domain.PRACTICE && practiceService.isReviewEntry(entryId)) {
+            telegramSenderService.sendDifficultyPrompt(chatId, entryId, practiceService.getProblemName(entryId));
+        } else {
+            telegramSenderService.sendImportancePrompt(chatId, entryId, entry.getDomain());
+        }
     }
 
     public void switchDomain(UUID entryId, Domain newDomain, Long chatId) {
@@ -135,7 +138,11 @@ public class IngestService {
 
         createDetailFor(newDomain, entry, Map.of());
 
-        telegramSenderService.sendImportancePrompt(chatId, entryId, newDomain);
+        if (newDomain == Domain.PRACTICE && practiceService.isReviewEntry(entryId)) {
+            telegramSenderService.sendDifficultyPrompt(chatId, entryId, practiceService.getProblemName(entryId));
+        } else {
+            telegramSenderService.sendImportancePrompt(chatId, entryId, newDomain);
+        }
     }
 
     public void cancelEntry(UUID entryId, Long chatId) {
@@ -157,6 +164,15 @@ public class IngestService {
         telegramSenderService.sendMessage(chatId, "✅ Importance set to " + importance);
     }
 
+    // Called when the "how did it go" difficulty prompt gets answered —
+    // this is where the actual spaced-repetition schedule updates.
+    public void applyPracticeDifficulty(UUID entryId, boolean struggled, Long chatId) {
+        PracticeProblem problem = practiceService.applyReview(entryId, struggled);
+        telegramSenderService.sendMessage(chatId,
+                (struggled ? "😓 Noted — resetting the interval. " : "😎 Nice. ")
+                        + "Next review: " + problem.getNextReviewDate());
+    }
+
     private boolean containsTrustKeyword(String text) {
         return Pattern.compile(Pattern.quote(trustKeyword), Pattern.CASE_INSENSITIVE)
                 .matcher(text).find();
@@ -168,19 +184,21 @@ public class IngestService {
 
     private void createDetailFor(Domain domain, Entry entry, Map<String, Object> fields) {
         switch (domain) {
-            case EXPENSE -> expenseService.createDetail(entry, fields);
             case JOURNAL -> journalService.createDetail(entry, fields);
             case JOB -> jobService.createDetail(entry, fields);
             case NOTE -> noteService.createDetail(entry, fields);
+            case PRACTICE -> practiceService.createDetail(entry, fields);
+            case EXPENSE -> log.warn("EXPENSE domain is deprecated — this should never be reached; entry {} unhandled", entry.getId());
         }
     }
 
     private void deleteDetailFor(Domain domain, UUID entryId) {
         switch (domain) {
-            case EXPENSE -> expenseService.deleteDetail(entryId);
             case JOURNAL -> journalService.deleteDetail(entryId);
             case JOB -> jobService.deleteDetail(entryId);
             case NOTE -> noteService.deleteDetail(entryId);
+            case PRACTICE -> practiceService.deleteDetail(entryId);
+            case EXPENSE -> log.warn("EXPENSE domain is deprecated — nothing to delete for entry {}", entryId);
         }
     }
 }

@@ -6,6 +6,7 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
+import java.time.Instant;
 import java.time.LocalDate;
 import java.util.UUID;
 
@@ -35,4 +36,9 @@ public class JobDetail {
 
     @Column(columnDefinition = "TEXT")
     private String notes;
+
+    // When this application was last touched — by a manual /edit or /status,
+    // or by the email monitor matching a new message. Drives the 30-day
+    // ghosting rule: APPLIED + no update in 30 days → GHOSTED.
+    private Instant lastUpdated;
 }
