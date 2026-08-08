@@ -1,30 +1,28 @@
 package com.achlys20.LifeLog.controller;
 
 import com.achlys20.LifeLog.dto.ExpenseStats;
+import com.achlys20.LifeLog.dto.JobStatusUpdateRequest;
 import com.achlys20.LifeLog.dto.OverviewResponse;
 import com.achlys20.LifeLog.entity.ExpenseDetail;
 import com.achlys20.LifeLog.entity.JobDetail;
 import com.achlys20.LifeLog.entity.JournalDetail;
 import com.achlys20.LifeLog.entity.NoteDetail;
+import com.achlys20.LifeLog.entity.StreakState;
 import com.achlys20.LifeLog.service.ExpenseService;
 import com.achlys20.LifeLog.service.JobService;
 import com.achlys20.LifeLog.service.JournalService;
 import com.achlys20.LifeLog.service.NoteService;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RequestParam;
-import org.springframework.web.bind.annotation.RestController;
+import com.achlys20.LifeLog.service.StreakService;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
-// Read-only for now, deliberately — matches the build order's "read-only first"
-// step. Create/edit/delete already exist via the Telegram commands; the dashboard
-// doesn't need to duplicate them until there's an actual reason to (e.g. editing
-// being genuinely easier with a mouse than typing "/edit ... :: field=value").
 @RestController
 @RequestMapping("/api")
 public class DashboardApiController {
@@ -33,17 +31,20 @@ public class DashboardApiController {
     private final JournalService journalService;
     private final JobService jobService;
     private final NoteService noteService;
+    private final StreakService streakService;
 
     public DashboardApiController(
             ExpenseService expenseService,
             JournalService journalService,
             JobService jobService,
-            NoteService noteService
+            NoteService noteService,
+            StreakService streakService
     ) {
         this.expenseService = expenseService;
         this.journalService = journalService;
         this.jobService = jobService;
         this.noteService = noteService;
+        this.streakService = streakService;
     }
 
     @GetMapping("/overview")
@@ -51,8 +52,12 @@ public class DashboardApiController {
         ExpenseStats stats = expenseService.getOverviewStats();
         long appsThisWeek = jobService.countAppliedSince(LocalDate.now().minusDays(7));
         long totalNotes = noteService.list(null).size();
-        // streak is null until StreakState exists — frontend must handle this gracefully
-        return new OverviewResponse(stats.spend(), stats.income(), stats.net(), appsThisWeek, totalNotes, null);
+
+        StreakState streakState = streakService.getCurrentState();
+        int streak = streakState != null ? streakState.getCurrentStreak() : 0;
+        boolean grace = streakState != null && streakState.isGraceDayUsed();
+
+        return new OverviewResponse(stats.spend(), stats.income(), stats.net(), appsThisWeek, totalNotes, streak, grace);
     }
 
     @GetMapping("/expenses")
@@ -80,6 +85,15 @@ public class DashboardApiController {
     @GetMapping("/jobs")
     public List<JobDetail> jobs() {
         return jobService.listAll();
+    }
+
+    // Second write endpoint on the dashboard (after Settings) — needed for
+    // drag-and-drop status changes on the Job Tracker board. Reuses the same
+    // updateStatus(...) method the /status chat command already calls.
+    @PatchMapping("/jobs/{entryId}/status")
+    public ResponseEntity<Void> updateJobStatus(@PathVariable UUID entryId, @RequestBody JobStatusUpdateRequest request) {
+        boolean ok = jobService.updateStatus(entryId, request.status());
+        return ok ? ResponseEntity.ok().build() : ResponseEntity.badRequest().build();
     }
 
     @GetMapping("/notes")

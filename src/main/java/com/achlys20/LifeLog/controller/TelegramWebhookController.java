@@ -1,17 +1,23 @@
 package com.achlys20.LifeLog.controller;
 
 import com.achlys20.LifeLog.entity.Domain;
+import com.achlys20.LifeLog.entity.Importance;
 import com.achlys20.LifeLog.service.DeleteService;
 import com.achlys20.LifeLog.service.EditService;
+import com.achlys20.LifeLog.service.EmailIngestService;
 import com.achlys20.LifeLog.service.IngestService;
+import com.achlys20.LifeLog.service.JobService;
 import com.achlys20.LifeLog.service.ListService;
+import com.achlys20.LifeLog.service.PracticeService;
 import com.achlys20.LifeLog.service.TelegramSenderService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
@@ -35,27 +41,51 @@ public class TelegramWebhookController {
     private final DeleteService deleteService;
     private final ListService listService;
     private final EditService editService;
+    private final PracticeService practiceService;
     private final TelegramSenderService telegramSenderService;
+    private final EmailIngestService emailIngestService;
+    private final JobService jobService;
     private final Long allowedChatId;
+    private final String webhookSecretToken;
 
     public TelegramWebhookController(
             IngestService ingestService,
             DeleteService deleteService,
             ListService listService,
             EditService editService,
+            PracticeService practiceService,
             TelegramSenderService telegramSenderService,
-            @Value("${telegram.allowed-chat-id}") Long allowedChatId
+            EmailIngestService emailIngestService,
+            JobService jobService,
+            @Value("${telegram.allowed-chat-id}") Long allowedChatId,
+            @Value("${telegram.webhook-secret-token:}") String webhookSecretToken
     ) {
         this.ingestService = ingestService;
         this.deleteService = deleteService;
         this.listService = listService;
         this.editService = editService;
+        this.practiceService = practiceService;
         this.telegramSenderService = telegramSenderService;
+        this.emailIngestService = emailIngestService;
+        this.jobService = jobService;
         this.allowedChatId = allowedChatId;
+        this.webhookSecretToken = webhookSecretToken;
     }
 
     @PostMapping("/telegram")
-    public ResponseEntity<Void> handleUpdate(@RequestBody Update update) {
+    public ResponseEntity<Void> handleUpdate(
+            @RequestBody Update update,
+            @RequestHeader(value = "X-Telegram-Bot-Api-Secret-Token", required = false) String secretToken
+    ) {
+        // Telegram signs every webhook call with the secret token we registered in
+        // setWebhook. Reject anything that doesn't match, so random bots and probes
+        // can't hit our processing pipeline. Skipped when the secret isn't configured.
+        if (webhookSecretToken != null && !webhookSecretToken.isBlank()
+                && !webhookSecretToken.equals(secretToken)) {
+            log.warn("Rejected webhook call with invalid/missing secret token");
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+        }
+
         if (update.hasMessage()) {
             Message message = update.getMessage();
             if (!message.getChatId().equals(allowedChatId)) {
@@ -63,9 +93,6 @@ public class TelegramWebhookController {
                 return ResponseEntity.ok().build();
             }
 
-            // Attachment checks come BEFORE the plain-text check, since a photo
-            // message can carry a caption but message.getText() is null for it —
-            // the caption lives in a separate field (getCaption()).
             if (message.hasPhoto()) {
                 handlePhoto(message);
             } else if (message.getDocument() != null) {
@@ -80,28 +107,14 @@ public class TelegramWebhookController {
     }
 
     private void handlePhoto(Message message) {
-        // Telegram sends multiple resolutions of the same photo; the last one in
-        // the list is the largest/highest quality — that's the one worth keeping.
         List<PhotoSize> sizes = message.getPhoto();
         PhotoSize largest = sizes.get(sizes.size() - 1);
-
-        ingestService.processIncomingAttachment(
-                message.getChatId(),
-                largest.getFileId(),
-                message.getCaption(),
-                (long) message.getMessageId()
-        );
+        ingestService.processIncomingAttachment(message.getChatId(), largest.getFileId(), message.getCaption(), (long) message.getMessageId());
     }
 
     private void handleDocument(Message message) {
         Document doc = message.getDocument();
-
-        ingestService.processIncomingAttachment(
-                message.getChatId(),
-                doc.getFileId(),
-                message.getCaption(),
-                (long) message.getMessageId()
-        );
+        ingestService.processIncomingAttachment(message.getChatId(), doc.getFileId(), message.getCaption(), (long) message.getMessageId());
     }
 
     private void handleTextMessage(Message message) {
@@ -117,8 +130,26 @@ public class TelegramWebhookController {
             handleStatusCommand(chatId, text);
         } else if (text.startsWith("/edit ")) {
             handleEditCommand(chatId, text);
+        } else if (text.startsWith("/track ")) {
+            handleTrackCommand(chatId, text);
+        } else if (text.equals("/due")) {
+            telegramSenderService.sendMessage(chatId, practiceService.listDue());
         } else {
             ingestService.processIncomingMessage(chatId, text, telegramMessageId);
+        }
+    }
+
+    // "/track start Blind 75" or "/track list"
+    private void handleTrackCommand(Long chatId, String text) {
+        String rest = text.substring("/track ".length()).trim();
+        if (rest.startsWith("start ")) {
+            String name = rest.substring("start ".length()).trim();
+            String started = practiceService.startTrack(name);
+            telegramSenderService.sendMessage(chatId, "✅ Active track set to: " + started);
+        } else if (rest.equals("list")) {
+            telegramSenderService.sendMessage(chatId, practiceService.listTracks());
+        } else {
+            telegramSenderService.sendMessage(chatId, "Usage: /track start <name>  or  /track list");
         }
     }
 
@@ -131,9 +162,7 @@ public class TelegramWebhookController {
         String domain = parts[1];
         int count = 5;
         if (parts.length >= 3) {
-            try {
-                count = Integer.parseInt(parts[2]);
-            } catch (NumberFormatException ignored) { }
+            try { count = Integer.parseInt(parts[2]); } catch (NumberFormatException ignored) { }
         }
         listService.listRecent(chatId, domain, count);
     }
@@ -145,9 +174,7 @@ public class TelegramWebhookController {
             telegramSenderService.sendMessage(chatId, "Usage: /status <search terms> <newstatus>");
             return;
         }
-        String searchTerm = rest.substring(0, lastSpace).trim();
-        String newStatus = rest.substring(lastSpace + 1).trim();
-        editService.updateJobStatus(chatId, searchTerm, newStatus);
+        editService.updateJobStatus(chatId, rest.substring(0, lastSpace).trim(), rest.substring(lastSpace + 1).trim());
     }
 
     private void handleEditCommand(Long chatId, String text) {
@@ -161,9 +188,7 @@ public class TelegramWebhookController {
         Map<String, String> updates = new LinkedHashMap<>();
         for (String pair : halves[1].trim().split(",")) {
             String[] kv = pair.split("=", 2);
-            if (kv.length == 2) {
-                updates.put(kv[0].trim().toLowerCase(), kv[1].trim());
-            }
+            if (kv.length == 2) updates.put(kv[0].trim().toLowerCase(), kv[1].trim());
         }
         if (updates.isEmpty()) {
             telegramSenderService.sendMessage(chatId, "No valid field=value pairs found after '::'.");
@@ -189,8 +214,23 @@ public class TelegramWebhookController {
                 case "keep" -> ingestService.confirmGuess(UUID.fromString(parts[1]), chatId);
                 case "switch" -> ingestService.switchDomain(UUID.fromString(parts[1]), Domain.valueOf(parts[2]), chatId);
                 case "cancel" -> ingestService.cancelEntry(UUID.fromString(parts[1]), chatId);
+                case "importance" -> ingestService.setImportance(UUID.fromString(parts[1]), Importance.valueOf(parts[2]), chatId);
+                case "difficulty" -> ingestService.applyPracticeDifficulty(UUID.fromString(parts[1]), parts[2].equals("STRUGGLED"), chatId);
                 case "delsearch" -> deleteService.deleteEntry(UUID.fromString(parts[1]), chatId);
                 case "delcancel" -> telegramSenderService.sendMessage(chatId, "Cancelled — nothing deleted.");
+                case "undo" -> {
+                    boolean ok = jobService.updateStatus(UUID.fromString(parts[1]), parts[2]);
+                    telegramSenderService.sendMessage(chatId,
+                            ok ? "↩️ Status reverted to " + parts[2] : "Couldn't revert — entry not found.");
+                }
+                case "jobok" -> { /* nothing to do — the tap itself is the confirmation */ }
+                case "addjob" -> emailIngestService.addJobFromEmail(
+                        chatId,
+                        parts.length > 1 ? parts[1] : "Unknown",
+                        parts.length > 2 && !parts[2].equals("-") ? parts[2] : "Unknown",
+                        parts.length > 3 && !parts[3].equals("-") ? parts[3] : null
+                );
+                case "ignorejob" -> telegramSenderService.sendMessage(chatId, "Ok — ignoring that email.");
                 default -> log.warn("Unrecognized callback action '{}'", parts[0]);
             }
         } catch (Exception e) {

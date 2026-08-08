@@ -35,5 +35,7 @@ public class Entry {
     private Instant createdAt;
 
     private boolean confirmed;
+
+    private Importance importance;
 }
 
